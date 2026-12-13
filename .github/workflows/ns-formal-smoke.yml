@@ -1,4 +1,4 @@
-name: R17N - formal toolchain smoke test
+name: R17N-A - formal toolchain smoke test
 on:
   workflow_dispatch:
 permissions: {}
@@ -70,6 +70,10 @@ jobs:
           name = "Solution"
           EOF
             printf 'theorem r17n_test (n : Nat) : n + 0 = n := by\n  sorry\n' > Challenge.lean
+            # Initialize trusted Lake metadata before any Solution exists.
+            lake update
+            test -s lake-manifest.json
+            echo "TRUSTED_MANIFEST $mode: PASS"
             case "$mode" in
               good) printf 'theorem r17n_test (n : Nat) : n + 0 = n := by\n  exact Nat.add_zero n\n' > Solution.lean ;;
               wrong) printf 'theorem r17n_test : True := by\n  trivial\n' > Solution.lean ;;
@@ -80,19 +84,24 @@ jobs:
           EOF
             set +e
             systemd-run --user --pipe --wait --collect \
-              --property=RestrictAddressFamilies=~AF_UNIX \
+              --property='RestrictAddressFamilies=~AF_UNIX AF_INET AF_INET6' \
               --property=NoNewPrivileges=yes \
               -E PATH="$PATH" --working-directory="$PWD" \
-              "$ROOT/bin/comparator" config.json > "$ROOT/$mode.log" 2>&1
+              lake env "$ROOT/bin/comparator" config.json > "$ROOT/$mode.log" 2>&1
             rc=$?
             set -e
             cat "$ROOT/$mode.log"
             echo "CONTROL $mode EXIT=$rc"
             if [ "$mode" = good ]; then
               test "$rc" -eq 0
+            elif [ "$mode" = wrong ]; then
+              test "$rc" -ne 0
+              grep -F "Challenge and solution theorem statement do not match" "$ROOT/$mode.log"
             else
               test "$rc" -ne 0
+              grep -F "Illegal axiom detected" "$ROOT/$mode.log"
+              grep -F "sorryAx" "$ROOT/$mode.log"
             fi
           done
-          echo 'SMOKE_CONTROLS: expected exit codes observed; inspect rejection causes in logs'
+          echo 'SMOKE_CONTROLS: expected exit codes and rejection causes observed'
           echo 'FORMAL_NS_PROOF: NOT_RUN'
