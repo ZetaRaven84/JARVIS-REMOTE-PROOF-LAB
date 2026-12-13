@@ -1,0 +1,98 @@
+name: R17N - formal toolchain smoke test
+on:
+  workflow_dispatch:
+permissions: {}
+jobs:
+  smoke:
+    if: github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - name: Install pinned tools and run independent controls
+        shell: bash
+        run: |
+          set -euo pipefail
+          export LC_ALL=C
+          test "$(id -u)" -ne 0
+          ROOT="$RUNNER_TEMP/r17n"
+          mkdir -p "$ROOT/bin"
+          export PATH="$ROOT/bin:$PATH"
+          cd "$ROOT"
+          fetch_at() {
+            local dir="$1" url="$2" rev="$3"
+            git init -q "$dir"
+            git -C "$dir" remote add origin "$url"
+            git -C "$dir" fetch --depth=1 origin "$rev"
+            git -C "$dir" checkout --detach FETCH_HEAD
+            test "$(git -C "$dir" rev-parse HEAD)" = "$rev"
+          }
+          echo '=== R17N: TOOLCHAIN ONLY, NOT NAVIER-STOKES PROOF ==='
+          curl --fail --location --retry 3 --silent --show-error \
+            https://github.com/leanprover/lean4/releases/download/v4.34.0-rc2/lean-4.34.0-rc2-linux.tar.zst \
+            -o lean.tar.zst
+          sha256sum lean.tar.zst
+          tar --zstd -xf lean.tar.zst
+          rm lean.tar.zst
+          export PATH="$ROOT/lean-4.34.0-rc2-linux/bin:$PATH"
+          lean --version
+          lean --version | grep -F '4.34.0-rc2'
+          lake --version
+          fetch_at comparator https://github.com/leanprover/comparator.git 19e111e2141cf333c7daff0f64c5f24acc91dd2e
+          python3 -c 'import json; d=json.load(open("comparator/lake-manifest.json")); assert any(p["name"]=="lean4export" and p["rev"]=="cacf989bd75f608700820f6afc595f32e7a99a4d" for p in d["packages"])'
+          (cd comparator; lake build comparator lean4export)
+          install -m 755 comparator/.lake/build/bin/comparator "$ROOT/bin/comparator"
+          test "$(git -C comparator/.lake/packages/lean4export rev-parse HEAD)" = cacf989bd75f608700820f6afc595f32e7a99a4d
+          install -m 755 comparator/.lake/packages/lean4export/.lake/build/bin/lean4export "$ROOT/bin/lean4export"
+          fetch_at landrun https://github.com/Zouuup/landrun.git 573aa723afb16bb1da2dbe24fc00df46cd0ad13b
+          (cd landrun; go version; CGO_ENABLED=0 go build -mod=readonly -trimpath -o "$ROOT/bin/landrun" ./cmd/landrun)
+          fetch_at nanoda https://github.com/ammkrn/nanoda_lib.git 7aa17cf6d5aca6a298db935f5a317076db2d1e25
+          (cd nanoda; rustc --version; cargo build --locked --release --jobs 4)
+          install -m 755 nanoda/target/release/nanoda_bin "$ROOT/bin/nanoda_bin"
+          sha256sum "$ROOT/bin/"*
+          echo 'TOOLCHAIN_BUILD: PASS'
+          # A real Landrun filesystem test, using only disposable files.
+          mkdir -p "$ROOT/probe/allowed"
+          printf 'unchanged\n' > "$ROOT/probe/protected"
+          landrun --rox / --rw "$ROOT/probe/allowed" -- /usr/bin/python3 -c 'import sys,pathlib,errno; p=pathlib.Path(sys.argv[1]); (p/"allowed"/"ok").write_text("ok"); exec("try:\n (p/\"protected\").write_text(\"changed\")\nexcept OSError as e:\n assert e.errno in (errno.EACCES,errno.EPERM), e\n print(\"LANDRUN_WRITE_DENIED\")\nelse:\n raise SystemExit(\"UNEXPECTED_WRITE\")")' "$ROOT/probe"
+          test "$(cat "$ROOT/probe/protected")" = unchanged
+          test "$(cat "$ROOT/probe/allowed/ok")" = ok
+          echo 'LANDRUN_FILESYSTEM: PASS'
+          # Three separate projects, no previous compilation of Solution.
+          for mode in good wrong sorry; do
+            mkdir "$ROOT/$mode"
+            cd "$ROOT/$mode"
+            printf 'leanprover/lean4:v4.34.0-rc2\n' > lean-toolchain
+            cat > lakefile.toml <<'EOF'
+          name = "R17NSmoke"
+          [[lean_lib]]
+          name = "Challenge"
+          [[lean_lib]]
+          name = "Solution"
+          EOF
+            printf 'theorem r17n_test (n : Nat) : n + 0 = n := by\n  sorry\n' > Challenge.lean
+            case "$mode" in
+              good) printf 'theorem r17n_test (n : Nat) : n + 0 = n := by\n  exact Nat.add_zero n\n' > Solution.lean ;;
+              wrong) printf 'theorem r17n_test : True := by\n  trivial\n' > Solution.lean ;;
+              sorry) cp Challenge.lean Solution.lean ;;
+            esac
+            cat > config.json <<'EOF'
+          {"challenge_module":"Challenge","solution_module":"Solution","enable_nanoda":true,"theorem_names":["r17n_test"],"permitted_axioms":["propext","Quot.sound","Classical.choice"]}
+          EOF
+            set +e
+            systemd-run --user --pipe --wait --collect \
+              --property=RestrictAddressFamilies=~AF_UNIX \
+              --property=NoNewPrivileges=yes \
+              -E PATH="$PATH" --working-directory="$PWD" \
+              "$ROOT/bin/comparator" config.json > "$ROOT/$mode.log" 2>&1
+            rc=$?
+            set -e
+            cat "$ROOT/$mode.log"
+            echo "CONTROL $mode EXIT=$rc"
+            if [ "$mode" = good ]; then
+              test "$rc" -eq 0
+            else
+              test "$rc" -ne 0
+            fi
+          done
+          echo 'SMOKE_CONTROLS: expected exit codes observed; inspect rejection causes in logs'
+          echo 'FORMAL_NS_PROOF: NOT_RUN'
