@@ -1,0 +1,66 @@
+name: JARVIS NS R17L - independent environment preflight
+on:
+  workflow_dispatch:
+permissions: {}
+jobs:
+  preflight:
+    if: ${{ github.event.repository.private == false }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Read-only environment and source audit
+        shell: bash
+        run: |
+          set -euo pipefail
+          export LC_ALL=C
+          echo '=== R17L PREFLIGHT (NOT A PROOF CHECK) ==='
+          uname -a
+          id
+          nproc
+          free -h
+          df -h "$RUNNER_TEMP"
+          python3 - <<'PY'
+          import ctypes, errno, os, platform
+          if platform.machine() != 'x86_64':
+              raise SystemExit('Unexpected architecture')
+          libc = ctypes.CDLL(None, use_errno=True)
+          abi = libc.syscall(444, 0, 0, 1)
+          print('LANDLOCK_ABI:', abi, 'errno:', ctypes.get_errno() if abi < 0 else 0)
+          print('NONROOT:', os.geteuid() != 0)
+          PY
+          if systemd-run --user --pipe --wait --collect --property=RestrictAddressFamilies=~AF_UNIX python3 -c 'import socket,errno; exec("try:\n socket.socket(socket.AF_UNIX)\nexcept OSError as e:\n assert e.errno in (errno.EPERM, errno.EACCES, errno.EAFNOSUPPORT), e\n print(\"AF_UNIX_BLOCKED\")\nelse:\n raise SystemExit(\"AF_UNIX_NOT_BLOCKED\")")'; then
+            echo 'SYSTEMD_AF_UNIX_PROBE: PASS'
+          else
+            echo 'SYSTEMD_AF_UNIX_PROBE: BLOCKED_OR_FAILED'
+          fi
+          SRC="$RUNNER_TEMP/ns-r17l-public-source"
+          mkdir "$SRC"
+          git -C "$SRC" init -q
+          git -C "$SRC" remote add origin https://github.com/openai/NavierStokesAndEuler.git
+          git -C "$SRC" fetch --depth=1 origin f9e8bc5b38b6e212696e8a30e3e91517af887bbd
+          test "$(git -C "$SRC" rev-parse FETCH_HEAD)" = f9e8bc5b38b6e212696e8a30e3e91517af887bbd
+          # Read Git objects only; do not check out or execute solution code.
+          export SRC
+          python3 - <<'PY'
+          import hashlib, json, os, subprocess
+          from pathlib import Path
+          def read(p):
+              return subprocess.check_output(['git','-C',os.environ['SRC'],'show','FETCH_HEAD:'+p])
+          paths=['lean-toolchain','lakefile.toml','lake-manifest.json','ComparatorChallenges/NavierStokes.json','ComparatorChallenges/NavierStokes.lean','NavierStokes/ComparatorSolution.lean']
+          for p in paths:
+              print('SHA256',hashlib.sha256(read(p)).hexdigest(),p)
+          assert read('lean-toolchain').decode().strip()=='leanprover/lean4:v4.34.0-rc2'
+          deps={x['name']:x['rev'] for x in json.loads(read('lake-manifest.json'))['packages']}
+          expected={'Comparator':'19e111e2141cf333c7daff0f64c5f24acc91dd2e','mathlib':'85e3a25e006c35636f0e53b0e9296caca2685bc0','lean4export':'cacf989bd75f608700820f6afc595f32e7a99a4d'}
+          assert all(deps.get(k)==v for k,v in expected.items())
+          cfg=json.loads(read('ComparatorChallenges/NavierStokes.json'))
+          assert cfg['enable_nanoda'] is True
+          assert cfg['challenge_module']=='ComparatorChallenges.NavierStokes'
+          assert cfg['solution_module']=='NavierStokes.ComparatorSolution'
+          assert set(cfg['permitted_axioms'])=={'propext','Quot.sound','Classical.choice'}
+          assert set(cfg['theorem_names'])=={'NavierStokes.Comparator.navier_stokes_breakdown_R3','NavierStokes.Comparator.navier_stokes_breakdown_periodic'}
+          print('SOURCE_PINS: PASS')
+          print('DEPENDENCIES:',json.dumps(deps,sort_keys=True))
+          print('FORMAL_PROOF_CHECK: NOT_RUN')
+          PY
+          echo 'PREFLIGHT_COMPLETE: inspect probes before any build'
