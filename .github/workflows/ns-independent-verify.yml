@@ -1,0 +1,111 @@
+name: R17O - Navier-Stokes independent verification
+on:
+  workflow_dispatch:
+permissions: {}
+jobs:
+  verify:
+    if: github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 330
+    steps:
+      - name: Rebuild validated tools and verify the pinned Navier-Stokes proof
+        shell: bash
+        run: |
+          set -euo pipefail
+          export LC_ALL=C
+          test "$(id -u)" -ne 0
+          ROOT="$RUNNER_TEMP/r17o"
+          mkdir -p "$ROOT/bin"
+          export PATH="$ROOT/bin:$PATH"
+          cd "$ROOT"
+          fetch_at() {
+            local dir="$1" url="$2" rev="$3"
+            git init -q "$dir"
+            git -C "$dir" remote add origin "$url"
+            git -C "$dir" fetch --depth=1 origin "$rev"
+            git -C "$dir" checkout --detach FETCH_HEAD
+            test "$(git -C "$dir" rev-parse HEAD)" = "$rev"
+          }
+          echo '=== R17O: NAVIER-STOKES C AND D ==='
+          curl --fail --location --retry 3 --silent --show-error \
+            https://github.com/leanprover/lean4/releases/download/v4.34.0-rc2/lean-4.34.0-rc2-linux.tar.zst \
+            -o lean.tar.zst
+          printf '%s  %s\n' 3d011041203acacf300d343a39673f7d233743397993797c941346ae9e5df1a8 lean.tar.zst | sha256sum -c -
+          tar --zstd -xf lean.tar.zst
+          rm lean.tar.zst
+          export PATH="$ROOT/lean-4.34.0-rc2-linux/bin:$PATH"
+          lean --version
+          lean --version | grep -F '4.34.0-rc2'
+          lake --version
+          fetch_at comparator https://github.com/leanprover/comparator.git 19e111e2141cf333c7daff0f64c5f24acc91dd2e
+          python3 -c 'import json; d=json.load(open("comparator/lake-manifest.json")); assert any(p["name"]=="lean4export" and p["rev"]=="cacf989bd75f608700820f6afc595f32e7a99a4d" for p in d["packages"])'
+          (cd comparator; lake build comparator lean4export)
+          install -m 755 comparator/.lake/build/bin/comparator "$ROOT/bin/comparator"
+          test "$(git -C comparator/.lake/packages/lean4export rev-parse HEAD)" = cacf989bd75f608700820f6afc595f32e7a99a4d
+          install -m 755 comparator/.lake/packages/lean4export/.lake/build/bin/lean4export "$ROOT/bin/lean4export"
+          fetch_at landrun https://github.com/Zouuup/landrun.git 573aa723afb16bb1da2dbe24fc00df46cd0ad13b
+          (cd landrun; go version; CGO_ENABLED=0 go build -mod=readonly -trimpath -o "$ROOT/bin/landrun" ./cmd/landrun)
+          fetch_at nanoda https://github.com/ammkrn/nanoda_lib.git 7aa17cf6d5aca6a298db935f5a317076db2d1e25
+          (cd nanoda; rustc --version; cargo build --locked --release --jobs 4)
+          install -m 755 nanoda/target/release/nanoda_bin "$ROOT/bin/nanoda_bin"
+          sha256sum "$ROOT/bin/"*
+          echo 'TOOLCHAIN_BUILD: PASS'
+          # A real Landrun filesystem test, using only disposable files.
+          mkdir -p "$ROOT/probe/allowed"
+          printf 'unchanged\n' > "$ROOT/probe/protected"
+          landrun --rox / --rw "$ROOT/probe/allowed" -- /usr/bin/python3 -c 'import sys,pathlib,errno; p=pathlib.Path(sys.argv[1]); (p/"allowed"/"ok").write_text("ok"); exec("try:\n (p/\"protected\").write_text(\"changed\")\nexcept OSError as e:\n assert e.errno in (errno.EACCES,errno.EPERM), e\n print(\"LANDRUN_WRITE_DENIED\")\nelse:\n raise SystemExit(\"UNEXPECTED_WRITE\")")' "$ROOT/probe"
+          test "$(cat "$ROOT/probe/protected")" = unchanged
+          test "$(cat "$ROOT/probe/allowed/ok")" = ok
+          echo 'LANDRUN_FILESYSTEM: PASS'
+          # Fresh pinned upstream source; never build the solution outside Comparator.
+          fetch_at ns https://github.com/openai/NavierStokesAndEuler.git f9e8bc5b38b6e212696e8a30e3e91517af887bbd
+          cd "$ROOT/ns"
+          printf '%s\n' \
+            '8190e75a201741065fe508b28955dd64dd72d090babe5f70ce6848879d68ae88  lean-toolchain' \
+            '97b2804da5b9a2cd0aaf44ce42b7c39e9947beff9d2ac01a11e0d3d867af1c09  lakefile.toml' \
+            '5ec1dc8e009008d0efb9601cd38f6ba54e753fd538b0e5f8c3e6c5ec72ee1e09  lake-manifest.json' \
+            '7610ecead7b390d80ff7f4229a3ff8f18d630e046f7ad1de4f92c7e8e76845b8  ComparatorChallenges/NavierStokes.json' \
+            '0cd193b8d5cbd0266e6e2f72e68dd5abcdcf2430ebd435dd9289737e9aa7da61  ComparatorChallenges/NavierStokes.lean' \
+            '52950d5d618a8d34c9bfbdb16641c81c276e97b6d7fd2a76c08577353f0b0227  NavierStokes/ComparatorSolution.lean' | sha256sum -c -
+          python3 - <<'PY'
+          import json
+          cfg=json.load(open('ComparatorChallenges/NavierStokes.json'))
+          assert cfg['challenge_module']=='ComparatorChallenges.NavierStokes'
+          assert cfg['solution_module']=='NavierStokes.ComparatorSolution'
+          assert cfg['enable_nanoda'] is True
+          assert set(cfg['theorem_names'])=={'NavierStokes.Comparator.navier_stokes_breakdown_R3','NavierStokes.Comparator.navier_stokes_breakdown_periodic'}
+          assert set(cfg['permitted_axioms'])=={'propext','Quot.sound','Classical.choice'}
+          assert not cfg.get('definition_names')
+          print('CHALLENGE_CONFIG: PASS')
+          PY
+          # Trust assumption: official Mathlib cache and pinned dependencies.
+          # The cache executable belongs to Mathlib, not the proof being checked.
+          lake exe cache get
+          git diff --exit-code -- lean-toolchain lakefile.toml lake-manifest.json ComparatorChallenges/NavierStokes.json ComparatorChallenges/NavierStokes.lean NavierStokes/ComparatorSolution.lean
+          python3 - <<'PY'
+          import json,subprocess
+          from pathlib import Path
+          manifest=json.load(open('lake-manifest.json'))
+          for p in manifest['packages']:
+              actual=subprocess.check_output(['git','-C',str(Path('.lake/packages')/p['name']),'rev-parse','HEAD'],text=True).strip()
+              assert actual==p['rev'],(p['name'],actual,p['rev'])
+              print('DEPENDENCY_PIN',p['name'],actual)
+          assert not list(Path('.lake/build').rglob('ComparatorSolution.olean')), 'Solution already compiled'
+          PY
+          df -h "$RUNNER_TEMP"
+          free -h
+          # Confirm socket restrictions in this runner, not only in the prior one.
+          systemd-run --user --pipe --wait --collect \
+            --property='RestrictAddressFamilies=~AF_UNIX AF_INET AF_INET6' \
+            --property=NoNewPrivileges=yes \
+            /usr/bin/python3 -c 'import socket,errno; exec("for family in (socket.AF_UNIX,socket.AF_INET,socket.AF_INET6):\n try:\n  s=socket.socket(family)\n except OSError as e:\n  assert e.errno in (errno.EPERM,errno.EACCES,errno.EAFNOSUPPORT), e\n else:\n  s.close()\n  raise SystemExit(\"UNEXPECTED_SOCKET_ACCESS\")\nprint(\"NETWORK_ISOLATION: PASS\")")'
+          echo 'FORMAL_NS_PROOF: START'
+          systemd-run --user --pipe --wait --collect \
+            --property='RestrictAddressFamilies=~AF_UNIX AF_INET AF_INET6' \
+            --property=NoNewPrivileges=yes \
+            -E PATH="$PATH" --working-directory="$PWD" \
+            lake env "$ROOT/bin/comparator" ComparatorChallenges/NavierStokes.json 2>&1 | tee "$ROOT/formal.log"
+          grep -F 'nanoda kernel accepts the solution' "$ROOT/formal.log"
+          grep -F 'Lean default kernel accepts the solution' "$ROOT/formal.log"
+          grep -F 'Your solution is okay!' "$ROOT/formal.log"
+          echo 'FORMAL_NS_PROOF: PASS (PINNED C AND D; SUBJECT TO TRUST ASSUMPTIONS)'
